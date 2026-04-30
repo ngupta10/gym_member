@@ -13,3 +13,12 @@ def app_root() -> Path:
 
 def app_data_dir() -> Path:
     return app_root() / "data"
+
+
+def logo_image_paths() -> list[Path]:
+    """Bundled logo paths (first existing file wins)."""
+    root = app_root()
+    return [
+        root / "assets" / "luwang_logo.jpeg",
+        root / "WhatsApp Image 2025-09-20 at 3.02.35 PM.jpeg",
+    ]

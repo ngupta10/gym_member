@@ -86,9 +86,17 @@ def search_members(q: str) -> list[dict[str, Any]]:
                    OR member_id LIKE ? COLLATE NOCASE
                    OR IFNULL(address, '') LIKE ? COLLATE NOCASE
                    OR IFNULL(join_date, '') LIKE ? COLLATE NOCASE
+                   OR (
+                        join_date IS NOT NULL
+                        AND LENGTH(join_date) >= 10
+                        AND (
+                            SUBSTR(join_date, 9, 2) || '-' || SUBSTR(join_date, 6, 2)
+                            || '-' || SUBSTR(join_date, 1, 4)
+                        ) LIKE ? COLLATE NOCASE
+                      )
                 ORDER BY name COLLATE NOCASE
                 """,
-                (like, like, like, like),
+                (like, like, like, like, like),
             )
         return [dict(row) for row in cur.fetchall()]
 

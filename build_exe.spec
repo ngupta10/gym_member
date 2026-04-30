@@ -2,14 +2,24 @@
 # Build on Windows (required for Windows .exe). Run: pyinstaller build_exe.spec
 # Output: dist\LuwangFitness\
 
+from PyInstaller.utils.hooks import collect_data_files
+
 block_cipher = None
+
+datas = [('assets', 'assets')]
+datas += collect_data_files('tkcalendar')
+datas += collect_data_files('babel')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=['PIL._tkinter_finder'],
+    datas=datas,
+    hiddenimports=[
+        'PIL._tkinter_finder',
+        'tkcalendar',
+        'babel.numbers',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

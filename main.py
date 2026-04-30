@@ -14,12 +14,14 @@ from typing import Any
 
 from PIL import Image, ImageTk
 
+from tkcalendar import Calendar
+
 import database as db
-from paths import app_data_dir
+from paths import app_data_dir, logo_image_paths
 
 
 PHOTOS_DIR = os.path.join(str(app_data_dir()), "photos")
-DATE_PATTERN = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+DATE_PATTERN_DDMMYYYY = re.compile(r"^(\d{1,2})-(\d{1,2})-(\d{4})$")
 
 
 def ensure_photos_dir() -> None:
@@ -30,11 +32,33 @@ def parse_optional_date(text: str) -> date | None:
     t = (text or "").strip()
     if not t:
         return None
-    m = DATE_PATTERN.match(t)
+    m = DATE_PATTERN_DDMMYYYY.match(t)
     if not m:
-        raise ValueError("Join date must be YYYY-MM-DD or empty.")
-    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    return date(y, mo, d)
+        raise ValueError("Join date must be DD-MM-YYYY or empty.")
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        return date(y, mo, d)
+    except ValueError as e:
+        raise ValueError("Invalid calendar date (DD-MM-YYYY).") from e
+
+
+def format_join_display(iso_val: str | None) -> str:
+    if not iso_val:
+        return ""
+    try:
+        return date.fromisoformat(iso_val).strftime("%d-%m-%Y")
+    except ValueError:
+        return iso_val
+
+
+def _parse_entry_to_calendar_date(entry: ttk.Entry) -> date | None:
+    t = entry.get().strip()
+    if not t:
+        return None
+    try:
+        return parse_optional_date(t)
+    except ValueError:
+        return None
 
 
 def copy_photo_to_store(src: str) -> str:
@@ -57,6 +81,9 @@ class LuwangFitnessApp(tk.Tk):
         self._photo_preview_ref: Any = None
         self._row_thumbs: dict[str, Any] = {}
         self._selected_photo_path: str | None = None
+        self._logo_image_ref: Any = None
+        self._inline_cal: Calendar | None = None
+        self._show_inline_cal = tk.BooleanVar(value=False)
 
         db.init_db()
 
@@ -72,18 +99,11 @@ class LuwangFitnessApp(tk.Tk):
         brand.grid(row=0, column=0, sticky="ew")
         brand.columnconfigure(1, weight=1)
 
-        logo_frame = ttk.LabelFrame(brand, text="Gym logo (placeholder)", padding=8)
+        logo_frame = ttk.LabelFrame(brand, text="Luwang Fitness", padding=8)
         logo_frame.grid(row=0, column=0, rowspan=2, sticky="ns")
-        self._logo_area = tk.Canvas(
-            logo_frame, width=160, height=100, highlightthickness=1, highlightbackground="#c0c0c0"
-        )
-        self._logo_area.pack()
-        self._logo_area.create_rectangle(
-            2, 2, 158, 98, fill="#f5f5f5", outline="#a0a0a0", dash=(4, 4)
-        )
-        self._logo_area.create_text(
-            80, 50, text="[ Logo ]\nLuwang Fitness", font=("Segoe UI", 11), fill="#666666"
-        )
+        self._logo_label = tk.Label(logo_frame, bg="#f2f2f2", width=22, height=6)
+        self._logo_label.pack()
+        self._load_brand_logo()
 
         title = ttk.Label(brand, text="Luwang Fitness", font=("Segoe UI", 20, "bold"))
         title.grid(row=0, column=1, sticky="w", padx=(16, 0))
@@ -130,12 +150,27 @@ class LuwangFitnessApp(tk.Tk):
         self._address.grid(row=r, column=1, sticky="ew", pady=2)
         r += 1
 
-        ttk.Label(form, text="Join date (optional)").grid(row=r, column=0, sticky="e", pady=2)
+        ttk.Label(form, text="Join date (optional)").grid(row=r, column=0, sticky="ne", pady=2)
         jd = ttk.Frame(form)
-        jd.grid(row=r, column=1, sticky="w", pady=2)
-        self._join_date = ttk.Entry(jd, width=20)
+        jd.grid(row=r, column=1, sticky="nw", pady=2)
+        self._join_date = ttk.Entry(jd, width=14)
         self._join_date.pack(side=tk.LEFT)
-        ttk.Label(jd, text="Format: YYYY-MM-DD", foreground="gray").pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(jd, text="Calendar…", command=self._open_calendar_popup).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Label(jd, text="DD-MM-YYYY", foreground="gray").pack(side=tk.LEFT, padx=(8, 0))
+        r += 1
+
+        ttk.Checkbutton(
+            form,
+            text="Show quick calendar (scroll wheel / header arrows change month)",
+            variable=self._show_inline_cal,
+            command=self._toggle_inline_calendar,
+        ).grid(row=r, column=1, sticky="w", pady=(0, 4))
+        r += 1
+
+        self._cal_outer = ttk.Frame(form)
+        self._cal_outer.grid(row=r, column=1, sticky="w", pady=(0, 4))
         r += 1
 
         btn_row = ttk.Frame(form)
@@ -171,7 +206,7 @@ class LuwangFitnessApp(tk.Tk):
         self._tree.heading("name", text="Name")
         self._tree.heading("member_id", text="Member ID")
         self._tree.heading("address", text="Address")
-        self._tree.heading("join_date", text="Join date")
+        self._tree.heading("join_date", text="Join date (DD-MM-YYYY)")
         self._tree.column("name", width=160)
         self._tree.column("member_id", width=100)
         self._tree.column("address", width=220)
@@ -219,6 +254,111 @@ class LuwangFitnessApp(tk.Tk):
         self._selected_photo_path = None
         self._photo_preview_ref = None
         self._preview.configure(image="", text="(no image)")
+
+    def _load_brand_logo(self) -> None:
+        for p in logo_image_paths():
+            path = str(p)
+            if not os.path.isfile(path):
+                continue
+            try:
+                img = Image.open(path).convert("RGBA")
+                img.thumbnail((168, 110), Image.Resampling.LANCZOS)
+                self._logo_image_ref = ImageTk.PhotoImage(img)
+                self._logo_label.configure(
+                    image=self._logo_image_ref, text="", width=168, height=110, bg="#f2f2f2"
+                )
+                return
+            except OSError:
+                continue
+        self._logo_label.configure(
+            image="",
+            text="Luwang\nFitness",
+            fg="#555555",
+            font=("Segoe UI", 12, "bold"),
+            width=18,
+            height=5,
+        )
+
+    def _bind_calendar_mousewheel(self, cal: Calendar) -> None:
+        def on_wheel(e: tk.Event) -> None:
+            prev = getattr(cal, "_prev_month", None)
+            nxt = getattr(cal, "_next_month", None)
+            if not callable(prev) or not callable(nxt):
+                return
+            num = getattr(e, "num", None)
+            delta = getattr(e, "delta", 0) or 0
+            if num == 4 or delta > 0:
+                prev()
+            elif num == 5 or delta < 0:
+                nxt()
+
+        cal.bind("<MouseWheel>", on_wheel)
+        cal.bind("<Button-4>", on_wheel)
+        cal.bind("<Button-5>", on_wheel)
+
+    def _toggle_inline_calendar(self) -> None:
+        for w in self._cal_outer.winfo_children():
+            w.destroy()
+        self._inline_cal = None
+        if not self._show_inline_cal.get():
+            return
+        today = date.today()
+        cur = _parse_entry_to_calendar_date(self._join_date) or today
+        cal = Calendar(
+            self._cal_outer,
+            selectmode="day",
+            year=cur.year,
+            month=cur.month,
+            day=cur.day,
+            date_pattern="dd-mm-yyyy",
+        )
+        cal.pack(anchor="w")
+        cal.bind("<<CalendarSelected>>", self._on_inline_cal_select)
+        self._bind_calendar_mousewheel(cal)
+        self._inline_cal = cal
+
+    def _on_inline_cal_select(self, _evt: tk.Event | None = None) -> None:
+        if not self._inline_cal:
+            return
+        try:
+            d = self._inline_cal.selection_get()
+        except tk.TclError:
+            return
+        self._join_date.delete(0, tk.END)
+        self._join_date.insert(0, d.strftime("%d-%m-%Y"))
+
+    def _open_calendar_popup(self) -> None:
+        top = tk.Toplevel(self)
+        top.title("Pick join date")
+        top.transient(self)
+        top.grab_set()
+        today = date.today()
+        cur = _parse_entry_to_calendar_date(self._join_date) or today
+        cal = Calendar(
+            top,
+            selectmode="day",
+            year=cur.year,
+            month=cur.month,
+            day=cur.day,
+            date_pattern="dd-mm-yyyy",
+        )
+        cal.pack(padx=10, pady=10)
+        self._bind_calendar_mousewheel(cal)
+
+        def apply() -> None:
+            try:
+                d = cal.selection_get()
+            except tk.TclError:
+                messagebox.showwarning("Date", "Select a day in the calendar.", parent=top)
+                return
+            self._join_date.delete(0, tk.END)
+            self._join_date.insert(0, d.strftime("%d-%m-%Y"))
+            top.destroy()
+
+        bf = ttk.Frame(top)
+        bf.pack(pady=(0, 10))
+        ttk.Button(bf, text="Apply", command=apply).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bf, text="Cancel", command=top.destroy).pack(side=tk.LEFT, padx=4)
 
     def _save_member(self) -> None:
         name = self._name.get().strip()
@@ -295,7 +435,7 @@ class LuwangFitnessApp(tk.Tk):
                             row["name"] or "",
                             row["member_id"] or "",
                             (row["address"] or "").replace("\n", " "),
-                            row["join_date"] or "",
+                            format_join_display(row.get("join_date")),
                         ),
                     )
                 except OSError:
@@ -308,7 +448,7 @@ class LuwangFitnessApp(tk.Tk):
                             row["name"] or "",
                             row["member_id"] or "",
                             (row["address"] or "").replace("\n", " "),
-                            row["join_date"] or "",
+                            format_join_display(row.get("join_date")),
                         ),
                     )
             else:
@@ -321,7 +461,7 @@ class LuwangFitnessApp(tk.Tk):
                         row["name"] or "",
                         row["member_id"] or "",
                         (row["address"] or "").replace("\n", " "),
-                        row["join_date"] or "",
+                        format_join_display(row.get("join_date")),
                     ),
                 )
 
