@@ -208,17 +208,17 @@ class LuwangFitnessApp(tk.Tk):
         ttk.Button(btn_row, text="Load selected for edit", command=self._load_selected_into_form).pack(
             side=tk.LEFT
         )
-        ttk.Button(btn_row, text="Cancel / new member", command=self._cancel_edit_mode).pack(
+        ttk.Button(btn_row, text="New member", command=self._cancel_edit_mode).pack(
             side=tk.LEFT, padx=(8, 0)
         )
         ttk.Button(btn_row, text="Delete selected", command=self._delete_selected).pack(
             side=tk.RIGHT
         )
-        ttk.Button(btn_row, text="Save member", command=self._save_member).pack(
-            side=tk.RIGHT, padx=(0, 8)
-        )
+        self._btn_save = ttk.Button(btn_row, text="Add member", command=self._save_member)
+        self._btn_save.pack(side=tk.RIGHT, padx=(0, 8))
 
         form.columnconfigure(1, weight=1)
+        self._update_form_title()
 
         # Table + search
         search_f = ttk.LabelFrame(right, text="Search members", padding=8)
@@ -264,8 +264,12 @@ class LuwangFitnessApp(tk.Tk):
     def _update_form_title(self) -> None:
         if self._editing_id is None:
             self._form_frame.configure(text="New member")
+            self._btn_save.configure(text="Add member")
         else:
-            self._form_frame.configure(text=f"Edit member (database id {self._editing_id})")
+            self._form_frame.configure(
+                text=f"Editing #{self._editing_id} — click New member before adding another person"
+            )
+            self._btn_save.configure(text="Update member")
 
     def _refresh_photo_preview(self) -> None:
         if self._remove_photo_flag:
@@ -288,19 +292,20 @@ class LuwangFitnessApp(tk.Tk):
             self._preview.configure(image="", text="(no image)")
 
     def _clear_form_fields(self) -> None:
+        """Clear the form and leave \"new member\" mode (not editing an existing row)."""
+        self._editing_id = None
+        self._current_db_photo = None
         self._name.delete(0, tk.END)
         self._member_id.delete(0, tk.END)
         self._address.delete("1.0", tk.END)
         self._join_date.delete(0, tk.END)
         self._staged_new_photo = None
         self._remove_photo_flag = False
+        self._update_form_title()
         self._refresh_photo_preview()
 
     def _cancel_edit_mode(self) -> None:
-        self._editing_id = None
-        self._current_db_photo = None
         self._clear_form_fields()
-        self._update_form_title()
 
     def _load_selected_into_form(self) -> None:
         sel = self._tree.selection()
