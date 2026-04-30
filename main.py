@@ -12,7 +12,7 @@ from datetime import date
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 from tkcalendar import Calendar
 
@@ -21,6 +21,8 @@ from paths import app_data_dir, logo_image_paths
 
 
 PHOTOS_DIR = os.path.join(str(app_data_dir()), "photos")
+# Preview only: whole image scaled to fit (never cropped). Files on disk are byte-for-byte copies.
+PREVIEW_MAX = (320, 320)
 DATE_PATTERN_DDMMYYYY = re.compile(r"^(\d{1,2})-(\d{1,2})-(\d{4})$")
 
 
@@ -62,13 +64,29 @@ def _parse_entry_to_calendar_date(entry: ttk.Entry) -> date | None:
 
 
 def copy_photo_to_store(src: str) -> str:
+    """Copy the image file as-is (no re-encode, no crop)."""
     ensure_photos_dir()
-    ext = os.path.splitext(src)[1].lower() or ".jpg"
-    if ext not in (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"):
+    ext = os.path.splitext(src)[1]
+    if not ext:
         ext = ".jpg"
     dest = os.path.join(PHOTOS_DIR, f"{uuid.uuid4().hex}{ext}")
     shutil.copy2(src, dest)
     return dest
+
+
+def _safe_delete_stored_photo(path: str | None) -> None:
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        common = os.path.commonpath([os.path.realpath(PHOTOS_DIR), os.path.realpath(path)])
+    except ValueError:
+        return
+    if common != os.path.realpath(PHOTOS_DIR):
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 class LuwangFitnessApp(tk.Tk):
@@ -80,7 +98,10 @@ class LuwangFitnessApp(tk.Tk):
 
         self._photo_preview_ref: Any = None
         self._row_thumbs: dict[str, Any] = {}
-        self._selected_photo_path: str | None = None
+        self._staged_new_photo: str | None = None
+        self._remove_photo_flag: bool = False
+        self._editing_id: int | None = None
+        self._current_db_photo: str | None = None
         self._logo_image_ref: Any = None
         self._inline_cal: Calendar | None = None
         self._show_inline_cal = tk.BooleanVar(value=False)
@@ -101,7 +122,7 @@ class LuwangFitnessApp(tk.Tk):
 
         logo_frame = ttk.LabelFrame(brand, text="Luwang Fitness", padding=8)
         logo_frame.grid(row=0, column=0, rowspan=2, sticky="ns")
-        self._logo_label = tk.Label(logo_frame, bg="#f2f2f2", width=22, height=6)
+        self._logo_label = tk.Label(logo_frame, bg="#f2f2f2")
         self._logo_label.pack()
         self._load_brand_logo()
 
@@ -120,8 +141,9 @@ class LuwangFitnessApp(tk.Tk):
         main.add(right, weight=1)
 
         # Form
-        form = ttk.LabelFrame(left, text="New / edit member", padding=10)
-        form.pack(fill=tk.BOTH, expand=True)
+        self._form_frame = ttk.LabelFrame(left, text="New member", padding=10)
+        self._form_frame.pack(fill=tk.BOTH, expand=True)
+        form = self._form_frame
 
         r = 0
         ttk.Label(form, text="Photo (optional)").grid(row=r, column=0, sticky="nw", pady=2)
@@ -131,7 +153,15 @@ class LuwangFitnessApp(tk.Tk):
         ttk.Button(photo_row, text="Clear", command=self._clear_photo).pack(side=tk.LEFT, padx=(8, 0))
         r += 1
 
-        self._preview = tk.Label(form, text="(no image)", width=28)
+        ttk.Label(
+            form,
+            text="Stored copy is the original file. Preview scales to fit (not cropped).",
+            foreground="gray",
+            font=("Segoe UI", 8),
+        ).grid(row=r, column=1, sticky="w")
+        r += 1
+
+        self._preview = tk.Label(form, text="(no image)", bg="#ebebeb", relief=tk.GROOVE)
         self._preview.grid(row=r, column=1, sticky="w", pady=4)
         r += 1
 
@@ -174,9 +204,17 @@ class LuwangFitnessApp(tk.Tk):
         r += 1
 
         btn_row = ttk.Frame(form)
-        btn_row.grid(row=r, column=0, columnspan=2, pady=12, sticky="e")
-        ttk.Button(btn_row, text="Save member", command=self._save_member).pack(side=tk.RIGHT)
+        btn_row.grid(row=r, column=0, columnspan=2, pady=12, sticky="ew")
+        ttk.Button(btn_row, text="Load selected for edit", command=self._load_selected_into_form).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(btn_row, text="Cancel / new member", command=self._cancel_edit_mode).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
         ttk.Button(btn_row, text="Delete selected", command=self._delete_selected).pack(
+            side=tk.RIGHT
+        )
+        ttk.Button(btn_row, text="Save member", command=self._save_member).pack(
             side=tk.RIGHT, padx=(0, 8)
         )
 
@@ -221,6 +259,74 @@ class LuwangFitnessApp(tk.Tk):
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
+        self._tree.bind("<Double-1>", lambda e: self._load_selected_into_form())
+
+    def _update_form_title(self) -> None:
+        if self._editing_id is None:
+            self._form_frame.configure(text="New member")
+        else:
+            self._form_frame.configure(text=f"Edit member (database id {self._editing_id})")
+
+    def _refresh_photo_preview(self) -> None:
+        if self._remove_photo_flag:
+            self._photo_preview_ref = None
+            self._preview.configure(image="", text="(no image)")
+            return
+        path: str | None = None
+        if self._staged_new_photo and os.path.isfile(self._staged_new_photo):
+            path = self._staged_new_photo
+        elif (
+            self._editing_id is not None
+            and self._current_db_photo
+            and os.path.isfile(self._current_db_photo)
+        ):
+            path = self._current_db_photo
+        if path:
+            self._show_preview(path)
+        else:
+            self._photo_preview_ref = None
+            self._preview.configure(image="", text="(no image)")
+
+    def _clear_form_fields(self) -> None:
+        self._name.delete(0, tk.END)
+        self._member_id.delete(0, tk.END)
+        self._address.delete("1.0", tk.END)
+        self._join_date.delete(0, tk.END)
+        self._staged_new_photo = None
+        self._remove_photo_flag = False
+        self._refresh_photo_preview()
+
+    def _cancel_edit_mode(self) -> None:
+        self._editing_id = None
+        self._current_db_photo = None
+        self._clear_form_fields()
+        self._update_form_title()
+
+    def _load_selected_into_form(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            messagebox.showinfo("Edit", "Select a row in the table first.")
+            return
+        row = db.get_member(int(sel[0]))
+        if not row:
+            messagebox.showerror("Edit", "Member not found.")
+            return
+        self._editing_id = int(row["id"])
+        self._name.delete(0, tk.END)
+        self._name.insert(0, row["name"] or "")
+        self._member_id.delete(0, tk.END)
+        self._member_id.insert(0, row["member_id"] or "")
+        self._address.delete("1.0", tk.END)
+        if row.get("address"):
+            self._address.insert("1.0", row["address"])
+        self._join_date.delete(0, tk.END)
+        self._join_date.insert(0, format_join_display(row.get("join_date")))
+        self._current_db_photo = row.get("photo_path")
+        self._staged_new_photo = None
+        self._remove_photo_flag = False
+        self._refresh_photo_preview()
+        self._update_form_title()
+
     def _clear_search(self) -> None:
         self._search.delete(0, tk.END)
         self._refresh_table()
@@ -235,25 +341,33 @@ class LuwangFitnessApp(tk.Tk):
         )
         if not path:
             return
-        self._selected_photo_path = path
-        self._show_preview(path)
+        self._staged_new_photo = path
+        self._remove_photo_flag = False
+        self._refresh_photo_preview()
 
     def _show_preview(self, path: str) -> None:
         try:
             img = Image.open(path)
-            img.thumbnail((120, 120), Image.Resampling.LANCZOS)
-            self._photo_preview_ref = ImageTk.PhotoImage(img)
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGBA")
+            disp = ImageOps.contain(img, PREVIEW_MAX, Image.Resampling.LANCZOS)
+            if disp.mode == "RGBA":
+                rgb = Image.new("RGB", disp.size, (235, 235, 235))
+                rgb.paste(disp, mask=disp.split()[3])
+                disp = rgb
+            self._photo_preview_ref = ImageTk.PhotoImage(disp)
             self._preview.configure(image=self._photo_preview_ref, text="")
         except OSError as e:
             messagebox.showerror("Image error", f"Could not open image:\n{e}")
-            self._selected_photo_path = None
+            if self._staged_new_photo == path:
+                self._staged_new_photo = None
             self._photo_preview_ref = None
             self._preview.configure(image="", text="(invalid image)")
 
     def _clear_photo(self) -> None:
-        self._selected_photo_path = None
-        self._photo_preview_ref = None
-        self._preview.configure(image="", text="(no image)")
+        self._staged_new_photo = None
+        self._remove_photo_flag = True
+        self._refresh_photo_preview()
 
     def _load_brand_logo(self) -> None:
         for p in logo_image_paths():
@@ -261,12 +375,16 @@ class LuwangFitnessApp(tk.Tk):
             if not os.path.isfile(path):
                 continue
             try:
-                img = Image.open(path).convert("RGBA")
-                img.thumbnail((168, 110), Image.Resampling.LANCZOS)
+                src = Image.open(path).convert("RGBA")
+                src.thumbnail((168, 110), Image.Resampling.LANCZOS)
+                # Flatten to RGB: RGBA + PhotoImage often shows blank on Windows Tk.
+                bg_rgb = (242, 242, 242)
+                img = Image.new("RGB", src.size, bg_rgb)
+                alpha = src.split()[3] if src.mode == "RGBA" else None
+                img.paste(src, mask=alpha)
                 self._logo_image_ref = ImageTk.PhotoImage(img)
-                self._logo_label.configure(
-                    image=self._logo_image_ref, text="", width=168, height=110, bg="#f2f2f2"
-                )
+                # Do not set width/height in "character" units — breaks image display on some Tk builds.
+                self._logo_label.configure(image=self._logo_image_ref, text="", bg="#f2f2f2")
                 return
             except OSError:
                 continue
@@ -275,8 +393,6 @@ class LuwangFitnessApp(tk.Tk):
             text="Luwang\nFitness",
             fg="#555555",
             font=("Segoe UI", 12, "bold"),
-            width=18,
-            height=5,
         )
 
     def _bind_calendar_mousewheel(self, cal: Calendar) -> None:
@@ -376,36 +492,74 @@ class LuwangFitnessApp(tk.Tk):
             messagebox.showwarning("Validation", str(e))
             return
 
-        stored: str | None = None
-        if self._selected_photo_path and os.path.isfile(self._selected_photo_path):
+        if self._editing_id is None:
+            stored: str | None = None
+            if (
+                self._staged_new_photo
+                and os.path.isfile(self._staged_new_photo)
+                and not self._remove_photo_flag
+            ):
+                try:
+                    stored = copy_photo_to_store(self._staged_new_photo)
+                except OSError as e:
+                    messagebox.showerror("File error", f"Could not save photo:\n{e}")
+                    return
             try:
-                stored = copy_photo_to_store(self._selected_photo_path)
+                db.add_member(name, member_id, address, jd, stored)
+            except Exception as e:
+                err = str(e).lower()
+                if "unique" in err:
+                    messagebox.showerror(
+                        "Duplicate", f"Member ID '{member_id}' is already registered."
+                    )
+                else:
+                    messagebox.showerror("Database error", str(e))
+                _safe_delete_stored_photo(stored)
+                return
+            self._clear_form_fields()
+            self._refresh_table()
+            messagebox.showinfo("Saved", "Member saved successfully.")
+            return
+
+        old_photo = self._current_db_photo
+        copied_new: str | None = None
+        if self._remove_photo_flag:
+            final_photo: str | None = None
+        elif self._staged_new_photo and os.path.isfile(self._staged_new_photo):
+            try:
+                copied_new = copy_photo_to_store(self._staged_new_photo)
             except OSError as e:
                 messagebox.showerror("File error", f"Could not save photo:\n{e}")
                 return
+            final_photo = copied_new
+        else:
+            final_photo = old_photo
 
         try:
-            db.add_member(name, member_id, address, jd, stored)
+            db.update_member(self._editing_id, name, member_id, address, jd, final_photo)
         except Exception as e:
             err = str(e).lower()
             if "unique" in err:
-                messagebox.showerror("Duplicate", f"Member ID '{member_id}' is already registered.")
+                messagebox.showerror(
+                    "Duplicate",
+                    f"Member ID '{member_id}' is already used by another member.",
+                )
             else:
                 messagebox.showerror("Database error", str(e))
-            if stored and os.path.isfile(stored):
-                try:
-                    os.remove(stored)
-                except OSError:
-                    pass
+            _safe_delete_stored_photo(copied_new)
             return
 
-        self._name.delete(0, tk.END)
-        self._member_id.delete(0, tk.END)
-        self._address.delete("1.0", tk.END)
-        self._join_date.delete(0, tk.END)
-        self._clear_photo()
+        if self._remove_photo_flag and old_photo:
+            _safe_delete_stored_photo(old_photo)
+        elif copied_new and old_photo and old_photo != copied_new:
+            _safe_delete_stored_photo(old_photo)
+
+        self._current_db_photo = final_photo
+        self._staged_new_photo = None
+        self._remove_photo_flag = False
+        self._refresh_photo_preview()
         self._refresh_table()
-        messagebox.showinfo("Saved", "Member saved successfully.")
+        messagebox.showinfo("Saved", "Member updated.")
 
     def _refresh_table(self) -> None:
         for iid in self._tree.get_children():
@@ -477,9 +631,15 @@ class LuwangFitnessApp(tk.Tk):
             messagebox.showinfo("Delete", "Select a row in the table first.")
             return
         iid = sel[0]
+        pk = int(iid)
         if not messagebox.askyesno("Confirm", "Delete this member from the database?"):
             return
-        db.delete_member(int(iid))
+        if self._editing_id == pk:
+            self._cancel_edit_mode()
+        row = db.get_member(pk)
+        if row and row.get("photo_path"):
+            _safe_delete_stored_photo(row["photo_path"])
+        db.delete_member(pk)
         self._refresh_table()
 
 

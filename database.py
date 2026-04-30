@@ -44,6 +44,19 @@ def init_db() -> None:
         )
 
 
+def get_member(member_pk: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            SELECT id, name, member_id, address, join_date, photo_path
+            FROM members WHERE id = ?
+            """,
+            (member_pk,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
 def add_member(
     name: str,
     member_id: str,
@@ -68,6 +81,32 @@ def add_member(
         return int(cur.lastrowid or 0)
 
 
+def update_member(
+    member_pk: int,
+    name: str,
+    member_id: str,
+    address: str,
+    join_date: date | None,
+    photo_path: str | None,
+) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE members
+            SET name = ?, member_id = ?, address = ?, join_date = ?, photo_path = ?
+            WHERE id = ?
+            """,
+            (
+                name.strip(),
+                member_id.strip(),
+                address.strip() or None,
+                join_date.isoformat() if join_date else None,
+                photo_path,
+                member_pk,
+            ),
+        )
+
+
 def search_members(q: str) -> list[dict[str, Any]]:
     """Search all text fields; empty query returns all."""
     with get_conn() as conn:
@@ -77,26 +116,31 @@ def search_members(q: str) -> list[dict[str, Any]]:
                 "FROM members ORDER BY name COLLATE NOCASE"
             )
         else:
-            like = f"%{q.strip()}%"
+            # Substring match, case-insensitive. CAST(member_id AS TEXT) avoids SQLite
+            # affinity quirks where LIKE on member_id failed to match for some values.
+            needle = q.strip().lower()
             cur = conn.execute(
                 """
                 SELECT id, name, member_id, address, join_date, photo_path
                 FROM members
-                WHERE name LIKE ? COLLATE NOCASE
-                   OR member_id LIKE ? COLLATE NOCASE
-                   OR IFNULL(address, '') LIKE ? COLLATE NOCASE
-                   OR IFNULL(join_date, '') LIKE ? COLLATE NOCASE
+                WHERE instr(lower(ifnull(name, '')), ?) > 0
+                   OR instr(lower(cast(member_id AS text)), ?) > 0
+                   OR instr(lower(ifnull(address, '')), ?) > 0
+                   OR instr(lower(ifnull(join_date, '')), ?) > 0
                    OR (
                         join_date IS NOT NULL
                         AND LENGTH(join_date) >= 10
-                        AND (
-                            SUBSTR(join_date, 9, 2) || '-' || SUBSTR(join_date, 6, 2)
-                            || '-' || SUBSTR(join_date, 1, 4)
-                        ) LIKE ? COLLATE NOCASE
+                        AND instr(
+                            lower(
+                                SUBSTR(join_date, 9, 2) || '-' || SUBSTR(join_date, 6, 2)
+                                || '-' || SUBSTR(join_date, 1, 4)
+                            ),
+                            ?
+                        ) > 0
                       )
                 ORDER BY name COLLATE NOCASE
                 """,
-                (like, like, like, like, like),
+                (needle, needle, needle, needle, needle),
             )
         return [dict(row) for row in cur.fetchall()]
 
