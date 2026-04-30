@@ -1,0 +1,3 @@
+# Install on the machine used to BUILD the exe (typically Windows).
+-r requirements.txt
+pyinstaller>=6.0
